@@ -1,0 +1,73 @@
+import maya.cmds as mc
+import maya.OpenMaya as om
+import math
+
+# 提取自edgeSensei_v1.51
+# X95 调整函数
+def X95():
+    # 获取当前选中的边
+    edges = mc.ls(fl=True, sl=True)
+    if not edges:
+        mc.error("请选中至少一条边")
+        return
+    
+    # 设置选择约束，确保选择的是与选中边相关的元素
+    mc.polySelectConstraint(m=2, w=2, type=0x8000)
+    mc.polySelectConstraint(disable=True)
+    
+    # 获取与选中边相连的顶点
+    getPoints = mc.ls(mc.polyListComponentConversion(edges, tv=True), fl=True)
+    
+    # 获取边环
+    edgeLoopExt = mc.ls(mc.polySelectSp(edges, q=1, loop=1), fl=True)
+
+    for p in getPoints:
+        # 获取与顶点相邻的边
+        surEedge = mc.ls(mc.polyListComponentConversion(p, te=True), fl=True)
+        # 排除掉已经获取的边环
+        nextTwoEdge = list(set(surEedge) - set(edgeLoopExt))
+        # 获取与这些边相连的顶点
+        surPoints = mc.ls(mc.polyListComponentConversion(nextTwoEdge, tv=True), fl=True)
+        # 移除当前点
+        surPoints.remove(p)  
+
+        if len(surPoints) == 2:
+            # 获取两个相邻点的世界坐标
+            ptA = mc.xform(surPoints[0], q=True, t=True, ws=True)
+            ptB = mc.xform(surPoints[1], q=True, t=True, ws=True)
+            midP = mc.xform(p, q=True, t=True, ws=True)
+
+            # 计算与当前点的距离
+            distA = math.sqrt(((ptA[0] - midP[0]) ** 2) + ((ptA[1] - midP[1]) ** 2) + ((ptA[2] - midP[2]) ** 2))
+            distB = math.sqrt(((ptB[0] - midP[0]) ** 2) + ((ptB[1] - midP[1]) ** 2) + ((ptB[2] - midP[2]) ** 2))
+
+            # 判断哪个点距离当前点更远
+            scaleBaseP = ''
+            scaleDistP = 0
+            if distA > distB:
+                scaleBaseP = ptA
+                scaleDistP = distA
+            else:
+                scaleBaseP = ptB
+                scaleDistP = distB
+
+            # 计算平均距离和比例
+            avgDist = (distA + distB) / 2
+            magV = avgDist / scaleDistP
+
+            # 如果比例小于1，则进行位置调整
+            if magV < 1:
+                vectBtwPnts = ((scaleBaseP[0] - midP[0]) * -1), ((scaleBaseP[1] - midP[1]) * -1), ((scaleBaseP[2] - midP[2]) * -1)
+                vectorToFinish = om.MFloatVector(vectBtwPnts[0], vectBtwPnts[1], vectBtwPnts[2])
+                raySource = om.MFloatPoint(scaleBaseP[0], scaleBaseP[1], scaleBaseP[2])
+                rayDirection = vectorToFinish
+                magnitude = vectorToFinish.length()
+                new_magnitude = magnitude * magV
+                direction_normalized = vectorToFinish.normal()
+                scaled_direction = direction_normalized * new_magnitude
+                new_endpoint = raySource + scaled_direction
+                # 使用绝对位置移动顶点
+                mc.move(new_endpoint.x, new_endpoint.y, new_endpoint.z, p, absolute=True)
+
+# 执行 X95 函数
+X95()
