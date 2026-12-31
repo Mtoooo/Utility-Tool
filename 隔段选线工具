@@ -1,0 +1,428 @@
+# -*- coding: utf-8 -*-
+
+"""
+隔段选择（Maya 2022 / Python 3）
+
+用法：
+  1. 选中一串相连的多边形边（线段），比如 6 条
+  2. 点「隔段选择」→ 保留第 1、3、5 条（隔一条留一条）
+  3. 点「反选」→ 切到第 2、4、6 条
+
+说明：
+  · 选中的边会按「首尾相连」的顺序排成一条链，再按顺序隔一条留一条
+  · 同时选中多条不相连的线段时，每条线段各自隔段（每条都从第 1 条开始留）
+  · 互不相连的孤立边（比如圆柱一圈竖边）会按空间顺序排成一圈/一排，
+    再整体隔段
+  · 选中的是闭合环（一圈）时，按环的顺序隔段
+  · 有分叉（一个顶点连着 3 条以上选中的边）时，尽量按相连的顺序交替
+"""
+
+import math
+from collections import defaultdict
+
+import maya.cmds as cmds
+import maya.api.OpenMaya as om
+
+TOOL_NAME = "alternateEdgePanel"
+_panel = None
+
+# 记住上一次的原始线段链，这样点「反选」时知道另一半是什么
+
+_state = {"chains": None, "last": None, "parity": None}
+
+# ================================================================ 解析
+
+def _parse_edge(comp):
+    """把 "|pPlane1.e[12]" 解析成 ("|pPlane1", 12)"""
+    if ".e[" not in comp:
+        return None, None
+    left, rest = comp.rsplit(".e[", 1)
+    try:
+        idx = int(rest.rstrip("]"))
+    except ValueError:
+        return None, None
+    return left, idx
+
+def _resolve_shape(obj):
+    """obj 可能是 transform 或 shape，统一返回 (transform, shape) 的完整路径"""
+    if not obj:
+        return None, None
+    long_names = cmds.ls(obj, long=True) or []
+    if not long_names:
+        return None, None
+    full = long_names[0]
+    try:
+        ntype = cmds.nodeType(full)
+    except Exception:
+        return None, None
+    if ntype == "mesh":
+        parents = cmds.listRelatives(full, parent=True, fullPath=True) or []
+        return (parents[0] if parents else full), full
+    shapes = cmds.listRelatives(full, shapes=True, fullPath=True, type="mesh") or []
+    if not shapes:
+        return None, None
+    return full, shapes[0]
+
+# ================================================================ 排序
+
+def _walk_chain(comp, adj):
+    """把一条连通分量排成顺序：尽量让相邻的两条边首尾相接"""
+    comp_set = set(comp)
+    if len(comp) == 1:
+        return list(comp)
+    deg = {e: len(adj[e] & comp_set) for e in comp}
+    if all(deg[e] <= 2 for e in comp):
+        # 简单路径：从端点出发；闭合环：从编号最小的边出发
+        ends = [e for e in comp if deg[e] <= 1]
+        start = min(ends) if ends else min(comp)
+        order = [start]
+        visited = {start}
+        cur = start
+        while True:
+            nxts = [n for n in adj[cur] if n in comp_set and n not in visited]
+            if not nxts:
+                break
+            nxt = min(nxts)
+            order.append(nxt)
+            visited.add(nxt)
+            cur = nxt
+        return order
+    # 有分叉：贪心走，走不动就跳到还没走过的边继续
+    order = []
+    visited = set()
+    cur = min(comp)
+    while len(order) < len(comp):
+        if cur in visited:
+            rest = [e for e in comp if e not in visited]
+            if not rest:
+                break
+            cur = min(rest)
+        order.append(cur)
+        visited.add(cur)
+        nxts = [n for n in adj[cur] if n in comp_set and n not in visited]
+        if nxts:
+            cur = min(nxts)
+        else:
+            rest = [e for e in comp if e not in visited]
+            if not rest:
+                break
+            cur = min(rest)
+    return order
+
+def _order_chains(shape, edge_idxs):
+    """把同一模型上选中的边排成若干条有序的链（每条链是边编号列表）"""
+    sel = om.MSelectionList()
+    sel.add(shape)
+    fn = om.MFnMesh(sel.getDagPath(0))
+    ev = {}
+    for e in edge_idxs:
+        v0, v1 = fn.getEdgeVertices(e)
+        ev[e] = (v0, v1)
+
+    # 顶点 -> 选中的边
+    v2e = defaultdict(list)
+    for e, (v0, v1) in ev.items():
+        v2e[v0].append(e)
+        v2e[v1].append(e)
+
+    # 两条边共用一个顶点就算相邻
+    adj = defaultdict(set)
+    for es in v2e.values():
+        if len(es) < 2:
+            continue
+        for i in range(len(es)):
+            for j in range(i + 1, len(es)):
+                a, b = es[i], es[j]
+                if a != b:
+                    adj[a].add(b)
+                    adj[b].add(a)
+
+    seen = set()
+    chains = []
+    for e in sorted(edge_idxs):
+        if e in seen:
+            continue
+        comp = []
+        stack = [e]
+        seen.add(e)
+        while stack:
+            x = stack.pop()
+            comp.append(x)
+            for y in adj[x]:
+                if y not in seen:
+                    seen.add(y)
+                    stack.append(y)
+        chains.append(_walk_chain(sorted(comp), adj))
+    return chains
+
+def _eig3_sym(m):
+    """对称 3x3 矩阵特征分解（Jacobi），返回按特征值从大到小排列的 [(值, 向量), ...]"""
+    a = [[float(m[i][j]) for j in range(3)] for i in range(3)]
+    v = [[1.0 if i == j else 0.0 for j in range(3)] for i in range(3)]
+    for _ in range(60):
+        p, q, mx = 0, 1, abs(a[0][1])
+        if abs(a[0][2]) > mx:
+            p, q, mx = 0, 2, abs(a[0][2])
+        if abs(a[1][2]) > mx:
+            p, q, mx = 1, 2, abs(a[1][2])
+        if mx < 1e-12:
+            break
+        app, aqq, apq = a[p][p], a[q][q], a[p][q]
+        theta = (aqq - app) / (2.0 * apq)
+        t = (1.0 if theta >= 0 else -1.0) / (abs(theta) + math.sqrt(theta * theta + 1.0))
+        c = 1.0 / math.sqrt(t * t + 1.0)
+        s = t * c
+        tau = s / (1.0 + c)
+        h = t * apq
+        a[p][p] = app - h
+        a[q][q] = aqq + h
+        a[p][q] = a[q][p] = 0.0
+        for i in range(3):
+            if i != p and i != q:
+                g = a[i][p]
+                hh = a[i][q]
+                a[i][p] = a[p][i] = g - s * (hh + g * tau)
+                a[i][q] = a[q][i] = hh + s * (g - hh * tau)
+        for i in range(3):
+            g = v[i][p]
+            hh = v[i][q]
+            v[i][p] = g - s * (hh + g * tau)
+            v[i][q] = hh + s * (g - hh * tau)
+    pairs = [(a[i][i], [v[0][i], v[1][i], v[2][i]]) for i in range(3)]
+    pairs.sort(key=lambda x: -x[0])
+    return pairs
+
+def _order_isolated(shape, edge_idxs):
+    """把互不相连的边按空间位置排成顺序：
+    围成一圈的（比如圆柱一圈竖边）按绕中心的角度排；
+    排成一排的按主方向投影排"""
+    sel = om.MSelectionList()
+    sel.add(shape)
+    fn = om.MFnMesh(sel.getDagPath(0))
+    centers = []
+    for e in edge_idxs:
+        v0, v1 = fn.getEdgeVertices(e)
+        p0 = fn.getPoint(v0, om.MSpace.kWorld)
+        p1 = fn.getPoint(v1, om.MSpace.kWorld)
+        centers.append(((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5, (p0.z + p1.z) * 0.5))
+    n = len(centers)
+    if n <= 2:
+        return list(edge_idxs)
+
+    cx = sum(c[0] for c in centers) / n
+    cy = sum(c[1] for c in centers) / n
+    cz = sum(c[2] for c in centers) / n
+    cov = [[0.0] * 3 for _ in range(3)]
+    for c in centers:
+        d = (c[0] - cx, c[1] - cy, c[2] - cz)
+        for i in range(3):
+            for j in range(3):
+                cov[i][j] += d[i] * d[j]
+    eig = _eig3_sym(cov)
+    v1 = eig[0][1]
+    v2 = eig[1][1]
+
+    # 投影到主平面 (v1, v2)
+    pts2 = []
+    for c in centers:
+        d = (c[0] - cx, c[1] - cy, c[2] - cz)
+        pts2.append((d[0] * v1[0] + d[1] * v1[1] + d[2] * v1[2],
+                     d[0] * v2[0] + d[1] * v2[1] + d[2] * v2[2]))
+    radii = [math.hypot(x, y) for x, y in pts2]
+    mean_r = sum(radii) / n
+    ring = False
+    if mean_r > 1e-9:
+        var = sum((r - mean_r) ** 2 for r in radii) / n
+        ring = math.sqrt(var) / mean_r < 0.18
+    if ring:
+        order = sorted(range(n), key=lambda i: math.atan2(pts2[i][1], pts2[i][0]))
+    else:
+        order = sorted(range(n), key=lambda i: pts2[i][0])
+    return [edge_idxs[i] for i in order]
+
+def _build_chains(edge_comps):
+    """把选中的边组件按模型分组、排成有序的链。
+    返回 [[组件名, ...], ...]"""
+    by_shape = {}
+    order = []
+    for comp in edge_comps:
+        obj, idx = _parse_edge(comp)
+        if obj is None:
+            continue
+        trans, shape = _resolve_shape(obj)
+        if not shape:
+            continue
+        if shape not in by_shape:
+            by_shape[shape] = (trans, [])
+            order.append(shape)
+        by_shape[shape][1].append(idx)
+
+    chains = []
+    for shape in order:
+        trans, idxs = by_shape[shape]
+        multi = []
+        singles = []
+        for chain in _order_chains(shape, idxs):
+            if len(chain) >= 2:
+                multi.append(chain)
+            else:
+                singles.append(chain[0])
+        for chain in multi:
+            chains.append(["%s.e[%d]" % (trans, e) for e in chain])
+        # 互不相连的孤立边（比如圆柱一圈竖边）合在一起按空间顺序排，
+        # 再整体隔段，这样也能隔一条留一条
+        if singles:
+            ordered = _order_isolated(shape, singles)
+            chains.append(["%s.e[%d]" % (trans, e) for e in ordered])
+    return chains
+
+def _current_edge_keys():
+    """返回当前选中的多边形边，统一规范成 "(完整 transform 路径).e[编号]" 的形式。
+    这样不管是 Maya 返回短名还是长名、带不带范围，都能和 _build_chains 的结果对上。"""
+    sel = cmds.ls(selection=True, flatten=True, long=True) or []
+    edges = cmds.filterExpand(sel, selectionMask=32, fullPath=True) or []
+    keys = set()
+    for comp in edges:
+        obj, idx = _parse_edge(comp)
+        if obj is None:
+            continue
+        trans, shape = _resolve_shape(obj)
+        if not shape:
+            continue
+        keys.add("%s.e[%d]" % (trans, idx))
+    return keys
+
+# ================================================================ 主逻辑
+
+def alternate(parity=0):
+    """隔段选择。
+    parity=0：「隔段选择」保留第 1、3、5… 条
+    parity=1：「反选」保留第 2、4、6… 条；
+              如果当前正好是上一次的结果，再点一次就切回另一半"""
+    cur_keys = _current_edge_keys()
+    if not cur_keys:
+        return False, "请先选中多边形边（线段）"
+
+    if _state["chains"] and _state["last"] == cur_keys:
+        chains = _state["chains"]
+        if parity == 1:
+            # 反选：在当前这一半和另一半之间切换
+            parity = 1 - _state["parity"]
+        else:
+            parity = 0
+    else:
+        chains = _build_chains(sorted(cur_keys))
+        if not chains:
+            return False, "选中的不是多边形边（线段）"
+        _state["chains"] = chains
+
+    keep = []
+    for chain in chains:
+        for i, comp in enumerate(chain):
+            if i % 2 == parity:
+                keep.append(comp)
+    if not keep:
+        return False, "选中的线段太少，无法隔段"
+
+    cmds.select(keep, replace=True)
+    _state["last"] = _current_edge_keys()
+    _state["parity"] = parity
+
+    total = sum(len(c) for c in chains)
+    half = "第 1、3、5… 条" if parity == 0 else "第 2、4、6… 条"
+    return True, "共 %d 条线段 → 保留 %d 条（%s）" % (total, len(keep), half)
+
+# ================================================================ UI
+
+from maya.app.general.mayaMixin import MayaQWidgetDockableMixin   # noqa: E402
+
+# Maya 2022~2024 用 PySide2，Maya 2025+ 换成了 PySide6，这里两个都兼容
+try:
+    from PySide2 import QtCore, QtWidgets                         # noqa: E402
+except ImportError:
+    from PySide6 import QtCore, QtWidgets                         # noqa: E402
+
+class AlternateEdgePanel(MayaQWidgetDockableMixin, QtWidgets.QWidget):
+    def __init__(self, parent=None):
+        super(AlternateEdgePanel, self).__init__(parent)
+        self.setObjectName(TOOL_NAME)
+        self.setWindowTitle("隔段选择")
+        self._build_ui()
+
+    def _build_ui(self):
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+
+        self.btn_alt = QtWidgets.QPushButton("隔段选择")
+        self.btn_alt.setMinimumHeight(34)
+        self.btn_alt.setToolTip(
+            "选中一串线段（多边形边）后点这里，\n"
+            "按相连顺序隔一条留一条：1 2 3 4 5 6 → 1 3 5")
+        lay.addWidget(self.btn_alt)
+
+        self.btn_inv = QtWidgets.QPushButton("反选")
+        self.btn_inv.setMinimumHeight(34)
+        self.btn_inv.setToolTip(
+            "切换另一半：1 3 5 ↔ 2 4 6")
+        lay.addWidget(self.btn_inv)
+
+        self.lbl = QtWidgets.QLabel("选中一串线段，点「隔段选择」")
+        self.lbl.setWordWrap(True)
+        self.lbl.setAlignment(QtCore.Qt.AlignCenter)
+        lay.addWidget(self.lbl)
+        lay.addStretch()
+
+        self.btn_alt.clicked.connect(lambda: self._run(0))
+        self.btn_inv.clicked.connect(lambda: self._run(1))
+
+    def _status(self, ok, msg):
+        self.lbl.setStyleSheet("color: %s;" % ("#66dd66" if ok else "#ff7777"))
+        self.lbl.setText(msg)
+        if ok:
+            print("[隔段选择] %s" % msg)
+        else:
+            cmds.warning("[隔段选择] %s" % msg)
+
+    def _run(self, parity):
+        try:
+            ok, msg = alternate(parity)
+        except Exception as e:
+            ok, msg = False, "执行出错：%s" % e
+        self._status(ok, msg)
+
+def show():
+    global _panel
+    # 先关掉上一次的面板，再清理残留的同名 workspaceControl，
+    # 否则重复运行脚本时 show(dockable=True) 可能因为重名而失败
+    if _panel is not None:
+        try:
+            _panel.close()
+        except Exception:
+            pass
+        _panel = None
+    try:
+        if cmds.workspaceControl(TOOL_NAME, exists=True):
+            cmds.deleteUI(TOOL_NAME)
+    except Exception:
+        pass
+
+    _panel = AlternateEdgePanel()
+    try:
+        _panel.show(dockable=True)
+    except Exception:
+        # 停靠失败就退回到普通浮动窗口，保证一定能打开
+        try:
+            _panel.show()
+        except Exception:
+            cmds.warning("[隔段选择] 面板打开失败")
+            raise
+    try:
+        _panel.raise_()
+        _panel.activateWindow()
+    except Exception:
+        pass
+    return _panel
+
+if __name__ == "__main__":
+    show()
