@@ -1,0 +1,511 @@
+# -*- coding: utf-8 -*-
+"""
+UV通道显示切换  v1.8  (Maya 2022, Python 3)
+
+文件: AA_1.8.py
+
+v1.8 修复: 材质/贴图 0/0/0 问题
+    v1.7 中 _collect_se_face_files 靠 instObjGroups 连接+遍历 sets, 在用户场景中找不到任何 SE(返回空).
+    v1.8 改用 Maya 标准 API 查 SE:  cmds.listSets(object=shape_or_xform, type=1)
+    type=1 => shadingEngine (可渲染集合).  这是找 "对象属于哪些材质组" 的最可靠命令.
+    同时加了多层 fallback + 诊断打印, 确保 SE/file 一定能拿到.
+
+面 UV 分配格式(与用户手动成功代码一致, 继承 v1.7):
+    cmds.select(face_list, r=True)
+    cmds.polyUVSet(cmds.ls(sl=1), e=1, uvSet=target)
+"""
+
+import maya.cmds as cmds
+
+WIN = "UVChanWin"
+VERSION = "v1.8"
+
+
+# ============ 基础工具 ============
+
+def _shape(xform):
+    s = cmds.listRelatives(xform, shapes=True, type="mesh", fullPath=True) or []
+    return s[0] if s else None
+
+
+def _targets():
+    sel = cmds.ls(selection=True, long=True) or []
+    out = []
+    for n in sel:
+        if _shape(n):
+            out.append(n)
+    if out:
+        return out
+    all_meshes = cmds.ls(type="mesh", long=True) or []
+    res = []
+    for m in all_meshes:
+        p = cmds.listRelatives(m, parent=True, fullPath=True) or []
+        if p:
+            res.append(p[0])
+    return res
+
+
+def _uv_names(shape):
+    try:
+        return cmds.polyUVSet(shape, query=True, allUVSets=True) or []
+    except Exception:
+        return []
+
+
+def _uv_index(shape, name):
+    try:
+        attrs = cmds.listAttr(shape + ".uvSet", multi=True) or []
+        for a in attrs:
+            if "[" not in a:
+                continue
+            idx = int(a.split("[")[1].split("]")[0])
+            nm = cmds.polyUVSet(shape, query=True, uvSetName=True, uvSetIndex=idx)
+            if isinstance(nm, (list, tuple)):
+                nm = nm[0] if nm else None
+            if nm == name:
+                return idx
+    except Exception:
+        pass
+    names = _uv_names(shape)
+    if name in names:
+        return names.index(name)
+    return None
+
+
+def _current_face_uvset(shape):
+    orig_sel = cmds.ls(selection=True, long=True) or []
+    try:
+        face_count = cmds.polyEvaluate(shape, face=True) or 0
+        if face_count <= 0:
+            return None
+        first_face = shape + ".f[0]"
+        cmds.select(first_face, replace=True)
+        cur = cmds.polyUVSet(cmds.ls(selection=True), query=True, uvSet=True)
+        if isinstance(cur, (list, tuple)):
+            cur = cur[0] if cur else None
+        return cur
+    except Exception as e:
+        print("[v1.8] _current_face_uvset FAIL: " + str(e))
+        return None
+    finally:
+        try:
+            if orig_sel:
+                cmds.select(orig_sel, replace=True)
+            else:
+                cmds.select(clear=True)
+        except Exception:
+            pass
+
+
+# ============ 收集文件节点(递归) ============
+
+def _collect_files(node, visited, result):
+    if node in visited or not cmds.objExists(node):
+        return
+    visited.add(node)
+    if cmds.nodeType(node) == "file":
+        result.add(node)
+        return
+    inputs = cmds.listConnections(node, source=True, destination=False) or []
+    for inp in inputs:
+        _collect_files(inp, visited, result)
+
+
+def _find_files_for_se(se):
+    files = set()
+    try:
+        shaders = cmds.listConnections(se + ".surfaceShader",
+                                       source=True, destination=False) or []
+    except Exception:
+        return files
+    visited = set()
+    for sh in shaders:
+        _collect_files(sh, visited, files)
+    return files
+
+
+# ============ 核心: 找 SE + 面范围 (v1.8 全新重写!) ============
+
+def _collect_se_face_files(shape):
+    """返回 [(SE, face_list, files)]
+
+    查 SE 优先级 (从最可靠到兜底):
+      1) listSets(object=shape, type=1)     标准方式
+      2) listSets(object=transform, type=1) 有的材质直接挂 transform
+      3) listConnections(instObjGroups, type=SE)  兼容老场景
+      4) 全局遍历所有 SE + sets(q=True) 成员匹配
+    """
+    xform = (cmds.listRelatives(shape, parent=True, fullPath=True) or [None])[0]
+    face_count = cmds.polyEvaluate(shape, face=True) or 0
+    all_faces = [shape + ".f[0:" + str(face_count - 1) + "]"] if face_count > 0 else []
+
+    ses = set()
+
+    # (1) listSets: shape 作为成员
+    try:
+        for s in (cmds.listSets(object=shape, type=1) or []):
+            if cmds.objExists(s) and cmds.nodeType(s) == "shadingEngine":
+                ses.add(s)
+    except Exception as e:
+        print("[v1.8][诊断] listSets(shape) 异常: " + str(e))
+
+    # (2) listSets: transform 作为成员
+    if xform and not ses:
+        try:
+            for s in (cmds.listSets(object=xform, type=1) or []):
+                if cmds.objExists(s) and cmds.nodeType(s) == "shadingEngine":
+                    ses.add(s)
+        except Exception as e:
+            print("[v1.8][诊断] listSets(xform) 异常: " + str(e))
+
+    # (3) instObjGroups 连接
+    if not ses:
+        try:
+            conns = cmds.listConnections(shape + ".instObjGroups",
+                                         destination=True, source=False,
+                                         type="shadingEngine") or []
+            for s in conns:
+                if cmds.objExists(s) and cmds.nodeType(s) == "shadingEngine":
+                    ses.add(s)
+        except Exception as e:
+            print("[v1.8][诊断] instObjGroups 异常: " + str(e))
+
+    # (4) 终极兜底: 遍历全部 shadingEngine
+    if not ses:
+        all_se = cmds.ls(type="shadingEngine", long=True) or []
+        for se in all_se:
+            try:
+                members = cmds.sets(se, query=True) or []
+            except Exception:
+                continue
+            if shape in members or (xform and xform in members):
+                ses.add(se)
+
+    # ================= 诊断打印 =================
+    print("[v1.8][诊断] shape=%s xform=%s faceCount=%d 找到SE=%d"
+          % (shape.split("|")[-1],
+             (xform or "").split("|")[-1],
+             face_count,
+             len(ses)))
+    for s in sorted(ses):
+        print("         SE: " + s.split("|")[-1])
+
+    # 对每个 SE 计算面范围 + 贴图
+    pairs = []
+    for se in sorted(ses):
+        try:
+            members = cmds.sets(se, query=True) or []
+        except Exception:
+            members = []
+
+        face_items = []
+        for m in members:
+            if not isinstance(m, str):
+                continue
+            # shape.f[...] 组件
+            if m.startswith(shape + ".") and ".f" in m:
+                face_items.append(m)
+                continue
+            # 整个 shape / transform 全归属
+            if m == shape or (xform and m == xform):
+                face_items = all_faces[:]
+                break
+
+        # 兜底: 没找到组件=整个 shape
+        if not face_items and all_faces:
+            face_items = all_faces[:]
+
+        files = _find_files_for_se(se)
+        # 再打印: SE 的 shader + files
+        shader_names = []
+        try:
+            shaders = cmds.listConnections(se + ".surfaceShader",
+                                           source=True, destination=False) or []
+            shader_names = [s.split("|")[-1] for s in shaders]
+        except Exception:
+            pass
+        print("         -> %s (shader=%s, faces=%d组件, file贴图=%d): %s"
+              % (se.split("|")[-1],
+                 ",".join(shader_names) or "-",
+                 len(face_items),
+                 len(files),
+                 ", ".join([f.split("|")[-1] for f in sorted(files)]) or "(无file)"))
+
+        pairs.append((se, face_items, files))
+    return pairs
+
+
+# ============ 切换核心 ============
+
+def _switch_one(mesh, target_uv):
+    shape = _shape(mesh)
+    if not shape:
+        return False, "无mesh节点"
+
+    names = _uv_names(shape)
+    if target_uv not in names:
+        return False, "无此UV集"
+    idx = _uv_index(shape, target_uv)
+    if idx is None:
+        return False, "无UV索引"
+    target_uv_attr = shape + ".uvSet[" + str(idx) + "].uvSetName"
+
+    all_uv_attrs = []
+    for nm in names:
+        ni = _uv_index(shape, nm)
+        if ni is not None:
+            all_uv_attrs.append(shape + ".uvSet[" + str(ni) + "].uvSetName")
+
+    orig_sel = cmds.ls(selection=True, long=True) or []
+
+    try:
+        # (1) UV 编辑器当前集
+        try:
+            cmds.polyUVSet(shape, edit=True, currentUVSet=True, uvSet=target_uv)
+        except Exception as e:
+            return False, "currentUVSet失败: " + str(e)
+
+        # (2) 按 SE 分配 UV 集 + uvLink 同步
+        se_data = _collect_se_face_files(shape)
+        se_count = len(se_data)
+        total_files = 0
+        uvlink_ok = 0
+
+        if not se_data:
+            print("[v1.8][警告] 完全没找到SE, 尝试整个shape一次性分配面UV")
+            # 没SE也强行整个shape分配面UV (视口贴图仍然能通过默认shadingEngine采样)
+            face_count = cmds.polyEvaluate(shape, face=True) or 0
+            if face_count > 0:
+                all_faces = [shape + ".f[0:" + str(face_count - 1) + "]"]
+                cmds.select(all_faces, replace=True)
+                sel_f = cmds.ls(selection=True) or []
+                if sel_f:
+                    try:
+                        cmds.polyUVSet(sel_f, edit=True, uvSet=target_uv)
+                    except Exception as e:
+                        print("[v1.8] polyUVSet fallback 分配FAIL: " + str(e))
+
+        for (se, face_list, files) in se_data:
+            if not face_list:
+                continue
+            # --- 2a) 按SE面范围分配 UV ---
+            try:
+                cmds.select(face_list, replace=True)
+                sel_f = cmds.ls(selection=True) or []
+                if sel_f:
+                    cmds.polyUVSet(sel_f, edit=True, uvSet=target_uv)
+            except Exception as e:
+                print("[v1.8] polyUVSet FAIL se=%s err=%s" % (se, str(e)))
+
+            # --- 2b) uvLink 每个 file ---
+            for fn in files:
+                total_files += 1
+                for old_attr in all_uv_attrs:
+                    if old_attr == target_uv_attr:
+                        continue
+                    try:
+                        cmds.uvLink(b=True, uvSet=old_attr, texture=fn, queryObject=se)
+                    except Exception:
+                        pass
+                try:
+                    cmds.uvLink(make=True, uvSet=target_uv_attr, texture=fn, queryObject=se)
+                    uvlink_ok += 1
+                except Exception as e1:
+                    try:
+                        cmds.uvLink(make=True, uvSet=target_uv_attr, texture=fn)
+                        uvlink_ok += 1
+                    except Exception as e2:
+                        print("[v1.8] uvLink FAIL se=%s file=%s e1=%s e2=%s"
+                              % (se, fn, str(e1), str(e2)))
+
+        # (3) 强制刷新 (三层)
+        try:
+            cmds.hardwareTextureRefresh(shape)
+        except Exception:
+            pass
+        try:
+            cmds.refresh(force=True)
+        except Exception:
+            try:
+                cmds.refresh()
+            except Exception:
+                pass
+        try:
+            cmds.ogs(reset=True)
+        except Exception:
+            pass
+    finally:
+        # 还原选择
+        try:
+            if orig_sel:
+                cmds.select(orig_sel, replace=True)
+            else:
+                cmds.select(clear=True)
+        except Exception:
+            pass
+
+    info = "OK(材质/%d; 贴图/%d/%d)" % (se_count, uvlink_ok, total_files)
+    return True, info
+
+
+# ======================= UI =======================
+
+def _refresh_menu(*args):
+    if not cmds.optionMenu("uvMenu", exists=True):
+        return
+
+    unique = set()
+    meshes = _targets()
+    for m in meshes:
+        sh = _shape(m)
+        if sh:
+            for u in _uv_names(sh):
+                unique.add(u)
+    arr = sorted(unique)
+    if not arr:
+        arr = ["(无)"]
+
+    existing = cmds.optionMenu("uvMenu", query=True, itemListLong=True) or []
+    cur_count = len(existing)
+    target_count = len(arr)
+    for i in range(target_count, cur_count):
+        try:
+            cmds.deleteUI(existing[i], menuItem=True)
+        except Exception:
+            pass
+    if target_count > cur_count:
+        for _ in range(cur_count, target_count):
+            try:
+                cmds.setParent("uvMenu", menu=True)
+            except Exception:
+                pass
+            cmds.menuItem(label="-")
+    items = cmds.optionMenu("uvMenu", query=True, itemListLong=True) or []
+    for i in range(min(len(items), len(arr))):
+        try:
+            cmds.menuItem(items[i], edit=True, label=str(arr[i]))
+        except Exception:
+            pass
+    selected_value = arr[0]
+    if meshes:
+        sh0 = _shape(meshes[0])
+        if sh0:
+            cur = _current_face_uvset(sh0)
+            if cur and cur in arr:
+                selected_value = cur
+    try:
+        cmds.optionMenu("uvMenu", edit=True, value=selected_value)
+    except Exception:
+        pass
+
+
+def _status(msg, warn=False):
+    if cmds.text("statusText", exists=True):
+        cmds.text("statusText", edit=True, label=msg)
+    if warn:
+        cmds.warning(msg)
+
+
+def _on_get(*args):
+    meshes = _targets()
+    if not meshes:
+        _status("场景中没有模型", True)
+        return
+    arr = []
+    first = None
+    for m in meshes:
+        sh = _shape(m)
+        cur = _current_face_uvset(sh) if sh else None
+        if first is None:
+            first = cur
+        names = _uv_names(sh) if sh else []
+        cur_s = cur if cur else "(无)"
+        arr.append(cur_s + " " + m.split("|")[-1] + "(" + ", ".join(names) + ")")
+    info = "; ".join(arr[:3])
+    if len(arr) > 3:
+        info += " ...(共%d个)" % len(arr)
+    _status(info)
+    if first and cmds.optionMenu("uvMenu", exists=True):
+        try:
+            items = cmds.optionMenu("uvMenu", query=True, itemListLong=True) or []
+            labels = [cmds.menuItem(it, query=True, label=True) for it in items]
+            if first in labels:
+                cmds.optionMenu("uvMenu", edit=True, value=first)
+        except Exception:
+            pass
+
+
+def _on_switch(*args):
+    if not cmds.optionMenu("uvMenu", exists=True):
+        return
+    target = cmds.optionMenu("uvMenu", query=True, value=True)
+    if not target or target.startswith("("):
+        _status("请先刷新并选择UV通道", True)
+        return
+    meshes = _targets()
+    if not meshes:
+        _status("场景中没有模型", True)
+        return
+
+    ok = 0
+    fails = []
+    for m in meshes:
+        good, info = _switch_one(m, target)
+        if good:
+            ok += 1
+            print("[v1.8] " + m.split("|")[-1] + " -> " + info)
+        else:
+            fails.append(m.split("|")[-1] + "(" + info + ")")
+
+    try:
+        cmds.optionMenu("uvMenu", edit=True, value=target)
+    except Exception:
+        pass
+
+    msg = "[" + target + "] 切换成功 " + str(ok) + "/" + str(len(meshes)) + " 个"
+    if fails:
+        _status(msg + " | 失败: " + "; ".join(fails), True)
+    else:
+        _status(msg)
+        try:
+            cmds.inViewMessage(assistMessage=msg, position="topCenter", fade=True,
+                               alpha=0.9, backgroundColor=[0.15, 0.45, 0.2], fontSize=13)
+        except Exception:
+            pass
+
+
+def show():
+    if cmds.window(WIN, exists=True):
+        cmds.deleteUI(WIN)
+
+    cmds.window(WIN, title="UV通道显示 " + VERSION,
+                widthHeight=(360, 128), sizeable=True)
+    cmds.columnLayout(adjustableColumn=True, rowSpacing=3, columnOffset=("both", 5))
+
+    cmds.separator(height=1, style="none")
+
+    cmds.rowLayout(numberOfColumns=3, columnWidth3=(60, 200, 75),
+                   adjustableColumn=2, columnAlign=(1, "left"))
+    cmds.text(label="UV通道:")
+    cmds.optionMenu("uvMenu", width=200)
+    cmds.menuItem(label="(刷新获取)")
+    cmds.button(label="刷新列表", width=75, height=22, command=_refresh_menu)
+    cmds.setParent("..")
+
+    cmds.separator(height=3, style="in")
+
+    cmds.rowLayout(numberOfColumns=2, columnWidth2=(175, 175))
+    cmds.button(label="获取当前UV通道", width=175, height=26, command=_on_get)
+    cmds.button(label="切换到选中UV通道", width=175, height=26, command=_on_switch)
+    cmds.setParent("..")
+
+    cmds.separator(height=2, style="none")
+    cmds.text("statusText", label="就绪 " + VERSION + " | 不选模型=全部执行", align="left")
+    cmds.separator(height=1, style="none")
+
+    cmds.showWindow(WIN)
+    _refresh_menu()
+
+
+if __name__ == "__main__" or __name__ == "__builtin__":
+    show()
