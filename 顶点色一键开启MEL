@@ -1,0 +1,82 @@
+// 顶点色显示控制器 - Maya 2022 最终生效版
+// 核心：界面中文 + Maya原生英文参数，通道切换立即生效
+global proc vertexColorControllerUI()
+{
+    if(`window -exists vertexColorWin`)
+        deleteUI vertexColorWin;
+
+    window -title "顶点色批量控制器" -widthHeight 480 220 -sizeable false vertexColorWin;
+    columnLayout -adjustableColumn true -columnAlign "center";
+
+    // 开关区域
+    frameLayout -label "顶点色显示开关" -labelAlign "center";
+    rowLayout -numberOfColumns 2 -columnWidth2 220 220;
+    button -label "显示顶点色" -width 200 -command "showVertexColor 1";
+    button -label "隐藏顶点色" -width 200 -command "showVertexColor 0";
+    setParent ..;
+    setParent ..;
+
+    // 通道区域（界面中文，内部英文参数）
+    frameLayout -label "显示颜色通道" -labelAlign "center";
+    rowLayout -numberOfColumns 3 -columnWidth3 150 150 150;
+    button -label "无" -width 140 -command "switchChannel \"None\"";
+    button -label "环境光" -width 140 -command "switchChannel \"Ambient\"";
+    button -label "环境光+漫反射" -width 140 -command "switchChannel \"Ambient+Diffuse\"";
+    setParent ..;
+    rowLayout -numberOfColumns 3 -columnWidth3 150 150 150;
+    button -label "漫反射" -width 140 -command "switchChannel \"Diffuse\"";
+    button -label "镜面反射" -width 140 -command "switchChannel \"Specular\"";
+    button -label "自发光" -width 140 -command "switchChannel \"Emission\"";
+    setParent ..;
+    setParent ..;
+
+    text -label "选中物体=仅选中生效 | 未选中=全场景生效" -align "center";
+    showWindow vertexColorWin;
+}
+
+// 开关顶点色显示
+global proc showVertexColor(int $show)
+{
+    string $sel[] = `ls -selection -long -type mesh`;
+    if(size($sel) == 0)
+        $sel = `ls -long -type mesh`;
+
+    string $mesh;
+    for ($mesh in $sel)
+    {
+        string $shp[] = `listRelatives -shapes -fullPath $mesh`;
+        if(size($shp)) $mesh = $shp[0];
+        setAttr ($mesh + ".displayColors") $show;
+    }
+
+    if($show) warning "已开启顶点色显示";
+    else warning "已关闭顶点色显示";
+}
+
+// 核心：切换通道 + 自动开启顶点色（保证生效）
+global proc switchChannel(string $chan)
+{
+    string $sel[] = `ls -selection -long -type mesh`;
+    if(size($sel) == 0)
+        $sel = `ls -long -type mesh`;
+
+    string $mesh;
+    for ($mesh in $sel)
+    {
+        string $shp[] = `listRelatives -shapes -fullPath $mesh`;
+        if(size($shp)) $mesh = $shp[0];
+        
+        // 自动开启顶点色显示，确保通道生效
+        setAttr ($mesh + ".displayColors") 1;
+        // Maya原生英文参数，100%识别
+        setAttr -type "string" ($mesh + ".displayColorChannel") $chan;
+    }
+
+    // 提示生效
+    warning "顶点色通道已切换完成，视图立即生效";
+    // 刷新视图
+    refresh;
+}
+
+// 启动插件
+vertexColorControllerUI();
