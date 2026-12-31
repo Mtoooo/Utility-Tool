@@ -1,0 +1,237 @@
+import maya.cmds as cmds
+
+import math
+
+from collections import defaultdict
+
+
+
+def calculate_distance_squared(p1, p2):
+
+  """计算两点之间的距离平方"""
+
+  return ((p2[0] - p1[0]) ** 2 + 
+
+      (p2[1] - p1[1]) ** 2 + 
+
+      (p2[2] - p1[2]) ** 2)
+
+
+
+def get_grid_key(position, grid_size):
+
+  """获取位置的网格键"""
+
+  return (int(position[0] // grid_size), int(position[1] // grid_size), int(position[2] // grid_size))
+
+
+
+def run_distance_check(threshold, result_label, select_button):
+
+  """检查所有顶点之间的距离并显示结果"""
+
+  cmds.currentUnit(linear='m')
+
+   
+
+  selected_objects = cmds.ls(selection=True, transforms=True)
+
+   
+
+  if not selected_objects:
+
+    cmds.text(result_label, edit=True, label='错误: 请选择至少一个模型。')
+
+    return
+
+
+
+  vertex_positions = []
+
+  vertex_to_index = {}
+
+  grid_size = threshold / math.sqrt(3)
+
+  grid = defaultdict(list)
+
+  threshold_squared = threshold ** 2
+
+
+
+  for obj in selected_objects:
+
+    vertices = cmds.ls(cmds.polyListComponentConversion(obj, toVertex=True), flatten=True)
+
+    for idx, vtx in enumerate(vertices):
+
+      pos = tuple(cmds.pointPosition(vtx, w=True))
+
+      vertex_positions.append(pos)
+
+      vertex_to_index[idx] = vtx
+
+      grid_key = get_grid_key(pos, grid_size)
+
+      grid[grid_key].append(idx)
+
+
+
+  num_vertices = len(vertex_positions)
+
+  close_vertices = set()
+
+
+
+  # 检查每个网格内的顶点对
+
+  for key in grid:
+
+    for idx1 in grid[key]:
+
+      for idx2 in grid[key]:
+
+        if idx1 < idx2:
+
+          distance_squared = calculate_distance_squared(vertex_positions[idx1], vertex_positions[idx2])
+
+          if distance_squared < threshold_squared:
+
+            close_vertices.add(idx1)
+
+            close_vertices.add(idx2)
+
+
+
+  # 检查邻近网格中的顶点对
+
+  for key in list(grid.keys()):
+
+    for dx in (-1, 0, 1):
+
+      for dy in (-1, 0, 1):
+
+        for dz in (-1, 0, 1):
+
+          neighbor_key = (key[0] + dx, key[1] + dy, key[2] + dz)
+
+          if neighbor_key in grid:
+
+            for idx1 in grid[key]:
+
+              for idx2 in grid[neighbor_key]:
+
+                if idx1 < idx2: # 只计算每对顶点一次
+
+                  distance_squared = calculate_distance_squared(vertex_positions[idx1], vertex_positions[idx2])
+
+                  if distance_squared < threshold_squared:
+
+                    close_vertices.add(idx1)
+
+                    close_vertices.add(idx2)
+
+
+
+  num_close_vertices = len(close_vertices)
+
+  result_message = (
+
+    '顶点总数: {}\n'
+
+    '距离小于阈值的顶点数: {}'
+
+    .format(num_vertices, num_close_vertices)
+
+  )
+
+   
+
+  cmds.text(result_label, edit=True, label=result_message)
+
+  cmds.button(select_button, edit=True, enable=True, command=lambda x: select_close_vertices(close_vertices, vertex_to_index))
+
+
+
+def select_close_vertices(close_vertices, vertex_to_index):
+
+  """选择距离小于阈值的顶点"""
+
+  selected_objects = cmds.ls(selection=True, transforms=True)
+
+  if not selected_objects:
+
+    cmds.confirmDialog(
+
+      title='错误',
+
+      message='请先选择一个模型。',
+
+      button=['确定']
+
+    )
+
+    return
+
+   
+
+  for obj in selected_objects:
+
+    vertices = cmds.ls(cmds.polyListComponentConversion(obj, toVertex=True), flatten=True)
+
+    close_vertex_names = [vertex_to_index[idx] for idx in close_vertices if vertex_to_index.get(idx) in vertices]
+
+    if close_vertex_names:
+
+      cmds.select(close_vertex_names, add=True)
+
+
+
+def create_setting_window():
+
+  """创建设置窗口"""
+
+  window_name = 'DistanceSettingWindow'
+
+   
+
+  if cmds.window(window_name, exists=True):
+
+    cmds.deleteUI(window_name)
+
+   
+
+  cmds.window(window_name, title="距离检查插件")
+
+  cmds.columnLayout(adjustableColumn=True)
+
+   
+
+  cmds.text(label="设置距离阈值（米）：")
+
+  distance_field = cmds.floatField(value=0.0001)
+
+   
+
+  result_label = cmds.text(label="", height=50)
+
+  select_button = cmds.button(label="选择重叠顶点", enable=False)
+
+   
+
+  cmds.button(label="开始检查", command=lambda x: run_distance_check(
+
+    cmds.floatField(distance_field, query=True, value=True), 
+
+    result_label, 
+
+    select_button
+
+  ))
+
+   
+
+  cmds.showWindow(window_name)
+
+
+
+create_setting_window()
